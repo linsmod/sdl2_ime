@@ -499,29 +499,29 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event) {
             // 可打印字符，插入到文本缓冲区
             if (ime->on_composing_commit) {
                 char text[2] = {(char)rime_key, '\0'};
-3                ime->on_composing_commit(text, "normal", event);
+                ime->on_composing_commit(text, "normal", event);
             }
-            printf("[DEBUG] IME 提交伪合成\n");
+            // printf("[DEBUG] IME 提交伪合成\n");
             // 关闭编辑器
         }
-        else {
-            if(rime_key == 0xff1b){ // Escape
-                printf("[DEBUG] 应用程序自身应该处理 Escape\n");
-            }
-            // Fallback 策略 2: BackSpace 删除（由应用程序处理）
-            // 参考 VRime: if (result.state === 3 && rimeKey === '{BackSpace}') { handleBackspace(); }
-            else if (rime_key == 0xff08) {  // BackSpace
-                printf("[DEBUG] 应用程序自身应该处理 BackSpace\n");
-            }
-            // Fallback 策略 3: Return 换行（由应用程序处理）
-            // 参考 VRime: if (result.state === 3 && rimeKey === '{Return}') { insert('\n'); }
-            else if (rime_key == 0xff0d) {  // Return
-                printf("[DEBUG] 应用程序自身应该处理 Return\n");
-            }
-            else{
-                printf("[DEBUG] 应用程序自身应该处理其他按键\n");
-            }
-        }
+        // else {
+        //     if(rime_key == 0xff1b){ // Escape
+        //         printf("[DEBUG] 应用程序自身应该处理 Escape\n");
+        //     }
+        //     // Fallback 策略 2: BackSpace 删除（由应用程序处理）
+        //     // 参考 VRime: if (result.state === 3 && rimeKey === '{BackSpace}') { handleBackspace(); }
+        //     else if (rime_key == 0xff08) {  // BackSpace
+        //         printf("[DEBUG] 应用程序自身应该处理 BackSpace\n");
+        //     }
+        //     // Fallback 策略 3: Return 换行（由应用程序处理）
+        //     // 参考 VRime: if (result.state === 3 && rimeKey === '{Return}') { insert('\n'); }
+        //     else if (rime_key == 0xff0d) {  // Return
+        //         printf("[DEBUG] 应用程序自身应该处理 Return\n");
+        //     }
+        //     else{
+        //         printf("[DEBUG] 应用程序自身应该处理其他按键\n");
+        //     }
+        // }
         rime_api->free_context(&context);
         return handled;
     }
