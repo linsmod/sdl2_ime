@@ -346,6 +346,10 @@ void delete_last_utf8_char(char *str) {
         while (SDL_PollEvent(&event)) {
             // 鼠标点击事件：检测是否点击输入框
             if (event.type == SDL_MOUSEBUTTONDOWN) {
+                // 先让输入法处理鼠标事件
+                if (simple_ime_onmousedown(ime, &event.button)) {
+                    continue;
+                }
                 int mouse_x = event.button.x;
                 int mouse_y = event.button.y;
                 // 检测是否点击输入框区域
@@ -408,6 +412,14 @@ void delete_last_utf8_char(char *str) {
             } else if (event.type == SDL_KEYUP) {
                 // 如果输入框激活，让输入法处理KEYUP
                 simple_ime_onkeyup(ime, &event.key);
+            } else if (event.type == SDL_MOUSEMOTION) {
+                // 让输入法处理鼠标移动事件（用于hover效果）
+                simple_ime_onmousemove(ime, &event.motion);
+            } else if (event.type == SDL_MOUSEBUTTONUP) {
+                // 让输入法处理鼠标释放事件
+                if (simple_ime_onmouseup(ime, &event.button)) {
+                    continue;
+                }
             }
         }
         

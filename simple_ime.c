@@ -212,6 +212,7 @@ SimpleIME* simple_ime_create(TTF_Font *font, SDL_Rect *input_rect,
     ime->font = font;
     ime->input_rect_ptr = input_rect;
     ime->exclusive_shift = 0;
+    ime->hover_candidate_index = -1;
 
     // 设置状态指示器区域（相对于输入框）
     ime->status_rect = (SDL_Rect){
@@ -762,6 +763,13 @@ static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime)
     
     // 候选词高度（只需要计算一个候选词的高度）
     int max_display = (window.num_candidates > 8) ? 8 : window.num_candidates;
+    
+    // 初始化候选词位置信息
+    ime->num_visible_candidates = max_display;
+    for (int i = 0; i < 10; i++) {
+        ime->candidate_rects[i] = (SDL_Rect){0, 0, 0, 0};
+    }
+    
     if (max_display > 0) {
         int cand_h;
         TTF_SizeUTF8(ime->font, "1·测试", NULL, &cand_h);
@@ -864,6 +872,14 @@ static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime)
         int item_w, item_h;
         TTF_SizeUTF8(ime->font, item_text, &item_w, &item_h);
         
+        // 记录候选词的渲染位置（包括左右各4px的padding）
+        ime->candidate_rects[i] = (SDL_Rect){
+            cand_rect.x + x_offset - 4,
+            cand_y - 2,
+            item_w + 8,
+            item_h + 4
+        };
+        
         // 检查是否是选中的候选词
         if (i == window.selected_index) {
             // 高亮样式：浅蓝色背景 + 蓝色文字
@@ -912,4 +928,135 @@ void simple_ime_render(SDL_Renderer *renderer, SimpleIME *ime) {
 
     simple_ime_render_status(renderer, ime);
     simple_ime_render_candidates(renderer, ime);
+}
+
+// 处理鼠标按下事件
+bool simple_ime_onmousedown(SimpleIME *ime, SDL_MouseButtonEvent *event) {
+    if (!ime || !ime->is_active) {
+        return false;
+    }
+    
+    // 只处理左键点击
+    if (event->button != SDL_BUTTON_LEFT) {
+        return false;
+    }
+    
+    // 获取点击位置
+    int mouse_x = event->x;
+    int mouse_y = event->y;
+    
+    printf("[DEBUG] MouseDown: (%d, %d)\n", mouse_x, mouse_y);
+    
+    // 检查是否点击了状态指示器（切换简体/繁体）
+    SDL_Rect *status_rect = &ime->status_rect;
+    if (mouse_x >= status_rect->x && mouse_x <= status_rect->x + status_rect->w &&
+        mouse_y >= status_rect->y && mouse_y <= status_rect->y + status_rect->h) {
+        // 获取当前的 ascii_mode 和 simplification 状态
+        int ascii_mode = rime_api->get_option(ime->session_id, "ascii_mode");
+        
+        if (!ascii_mode) {
+            // 在中文模式下，切换简体/繁体
+            int simplification = rime_api->get_option(ime->session_id, "simplification");
+            int new_simplification = simplification ? 0 : 1;
+            rime_api->set_option(ime->session_id, "simplification", new_simplification);
+            printf("[INFO] 点击状态指示器: %s模式\n", new_simplification ? "简体" : "繁体");
+        } else {
+            printf("[INFO] 英文模式下无法切换简体/繁体\n");
+        }
+        return true;
+    }
+    
+    // 检查是否点击了候选词
+    for (int i = 0; i < ime->num_visible_candidates; i++) {
+        SDL_Rect *cand_rect = &ime->candidate_rects[i];
+        if (cand_rect->w > 0 && cand_rect->h > 0) {
+            if (mouse_x >= cand_rect->x && mouse_x <= cand_rect->x + cand_rect->w &&
+                mouse_y >= cand_rect->y && mouse_y <= cand_rect->y + cand_rect->h) {
+                // 点击了第 i 个候选词
+                printf("[DEBUG] Clicked candidate %d\n", i);
+                
+                // 获取当前 context
+                RimeContext context;
+                RIME_STRUCT_INIT(RimeContext, context);
+                rime_api->get_context(ime->session_id, &context);
+                
+                // 检查是否有候选词
+                if (context.menu.num_candidates > 0 && i < context.menu.num_candidates) {
+                    // 选择候选词
+                    rime_api->select_candidate(ime->session_id, i);
+                    
+                    // 获取提交的文本
+                    RimeCommit commit;
+                    RIME_STRUCT_INIT(RimeCommit, commit);
+                    Bool has_commit = rime_api->get_commit(ime->session_id, &commit);
+                    
+                    if (has_commit && commit.text) {
+                        printf("[DEBUG] Commit from mouse click: '%s'\n", commit.text);
+                        if (ime->on_composing_commit) {
+                            ime->on_composing_commit(commit.text, "mouse", NULL);
+                        }
+                        rime_api->free_commit(&commit);
+                    }
+                    
+                    rime_api->free_context(&context);
+                    return true;
+                }
+                
+                rime_api->free_context(&context);
+            }
+        }
+    }
+    
+    return false;
+}
+
+// 处理鼠标移动事件（用于hover效果）
+bool simple_ime_onmousemove(SimpleIME *ime, SDL_MouseMotionEvent *event) {
+    if (!ime || !ime->is_active) {
+        return false;
+    }
+    
+    // 获取鼠标位置
+    int mouse_x = event->x;
+    int mouse_y = event->y;
+    
+    // 检查鼠标是否在候选词上
+    int old_hover_index = ime->hover_candidate_index;
+    ime->hover_candidate_index = -1;
+    
+    for (int i = 0; i < ime->num_visible_candidates; i++) {
+        SDL_Rect *cand_rect = &ime->candidate_rects[i];
+        if (cand_rect->w > 0 && cand_rect->h > 0) {
+            if (mouse_x >= cand_rect->x && mouse_x <= cand_rect->x + cand_rect->w &&
+                mouse_y >= cand_rect->y && mouse_y <= cand_rect->y + cand_rect->h) {
+                ime->hover_candidate_index = i;
+                break;
+            }
+        }
+    }
+    
+    // 如果hover状态改变，返回true表示需要重新渲染
+    if (old_hover_index != ime->hover_candidate_index) {
+        printf("[DEBUG] Hover index changed: %d -> %d\n", old_hover_index, ime->hover_candidate_index);
+        return true;
+    }
+    
+    return false;
+}
+
+// 处理鼠标释放事件
+bool simple_ime_onmouseup(SimpleIME *ime, SDL_MouseButtonEvent *event) {
+    if (!ime || !ime->is_active) {
+        return false;
+    }
+    
+    // 只处理左键点击
+    if (event->button != SDL_BUTTON_LEFT) {
+        return false;
+    }
+    
+    printf("[DEBUG] MouseUp: (%d, %d)\n", event->x, event->y);
+    
+    // 鼠标释放事件暂时不需要特殊处理
+    return false;
 }

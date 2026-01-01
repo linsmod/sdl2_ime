@@ -59,6 +59,11 @@ typedef struct {
     int exclusive_shift;     // Shift是否单独按下（用于切换语言）
     bool candinates_shown;
     
+    // 候选词位置信息（用于鼠标点击检测）
+    SDL_Rect candidate_rects[10];  // 最多10个候选词的位置
+    int num_visible_candidates;     // 可见的候选词数量
+    int hover_candidate_index;      // 当前hover的候选词索引 (-1表示没有)
+    
     // 回调函数指针（由应用程序提供）
     void (*on_composing_commit)(const char *text,const char* type, void *userdata);  // 文本提交时的回调
     bool (*is_inputable_fn)(void);    // 获取输入框焦点状态的回调
@@ -91,6 +96,15 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event);
 
 // 处理按键释放事件
 bool simple_ime_onkeyup(SimpleIME *ime, SDL_KeyboardEvent *event);
+
+// 处理鼠标按下事件
+bool simple_ime_onmousedown(SimpleIME *ime, SDL_MouseButtonEvent *event);
+
+// 处理鼠标移动事件
+bool simple_ime_onmousemove(SimpleIME *ime, SDL_MouseMotionEvent *event);
+
+// 处理鼠标释放事件
+bool simple_ime_onmouseup(SimpleIME *ime, SDL_MouseButtonEvent *event);
 
 // 更新输入法状态（每帧调用，用于定时任务等）
 void simple_ime_update(SimpleIME *ime);
