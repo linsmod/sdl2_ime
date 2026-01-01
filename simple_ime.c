@@ -65,13 +65,23 @@ static int is_printable(SDL_Keycode key) {
 // 将SDL键码转换为Rime键值
 // 参考 VRime 的 RIME_KEY_MAP
 static int sdl_to_rime_key(SDL_Keycode key, int has_shift) {
-    // 字母
+    // 字母 - 根据 has_shift 返回大写或小写
+    // 这是与 VRime 的关键区别：VRime 直接使用 event.key，自动反映 Shift 状态
+    // 在 SDL 中，我们需要手动处理 Shift 对大小写的影响
     if (key >= SDLK_a && key <= SDLK_z) {
-        return key - SDLK_a + 'a';
+        // 如果按下了 Shift 键，返回大写字母；否则返回小写字母
+        return has_shift ? (key - SDLK_a + 'A') : (key - SDLK_a + 'a');
     }
-    // 数字
+    // 数字 - 根据 has_shift 返回符号或数字
+    // 注意：Shift+1='!', Shift+2='@', 等等
     if (key >= SDLK_0 && key <= SDLK_9) {
-        return key - SDLK_0 + '0';
+        if (has_shift) {
+            // Shift + 数字键的符号映射
+            const char *shift_digits = "!@#$%^&*()";
+            return shift_digits[key - SDLK_0];
+        } else {
+            return key - SDLK_0 + '0';
+        }
     }
     
     // 特殊功能键和标点符号映射
@@ -99,21 +109,21 @@ static int sdl_to_rime_key(SDL_Keycode key, int has_shift) {
         case SDLK_DOLLAR: return '$';       // $
         case SDLK_PERCENT: return '%';      // %
         case SDLK_AMPERSAND: return '&';    // &
-        case SDLK_QUOTE: return '\'';       // ' (apostrophe)
+        case SDLK_QUOTE: return has_shift ? '"' : '\'';       // '/\" (Shift+='=\")
         case SDLK_LEFTPAREN: return '(';    // (
         case SDLK_RIGHTPAREN: return ')';  // )
         case SDLK_ASTERISK: return '*';    // *
         case SDLK_PLUS: return '+';         // +
-        case SDLK_COMMA: return ',';        // ,
+        case SDLK_COMMA: return has_shift ? '<' : ',';        // ,< (Shift+,=<)
         case SDLK_MINUS: return '-';        // -
-        case SDLK_PERIOD: return '.';      // .
-        case SDLK_SLASH: return '/';        // /
-        case SDLK_COLON: return ':';        // :
-        case SDLK_SEMICOLON: return ';';    // ;
-        case SDLK_LESS: return '<';         // <
-        case SDLK_EQUALS: return '=';       // =
-        case SDLK_GREATER: return '>';      // >
-        case SDLK_QUESTION: return '?';     // ?
+        case SDLK_PERIOD: return has_shift ? '>' : '.';      // .> (Shift+.=>)
+        case SDLK_SLASH: return has_shift ? '?' : '/';        // /? (Shift+/=?)
+        case SDLK_COLON: return ':';        // : (某些键盘布局有独立键)
+        case SDLK_SEMICOLON: return has_shift ? ':' : ';';    // ;/: (Shift+;=:)
+        case SDLK_LESS: return '<';         // < (某些键盘布局有独立键)
+        case SDLK_EQUALS: return has_shift ? '+' : '=';       // =/+ (Shift+=+)
+        case SDLK_GREATER: return '>';      // > (某些键盘布局有独立键)
+        case SDLK_QUESTION: return '?';     // ? (某些键盘布局有独立键)
         case SDLK_AT: return '@';           // @
         case SDLK_LEFTBRACKET: return has_shift ? '{' : '[';  // [/{ (Shift+[])
         case SDLK_BACKSLASH: return has_shift ? '|' : '\\';    // \/| (Shift+\)
@@ -248,15 +258,18 @@ void simple_ime_set_active(SimpleIME *ime, int active) {
 static void build_rime_key_sequence(int rime_key, int modifiers, char *buffer, size_t size) {
     const char *key_name = NULL;
 
-    // 普通可打印字符（不需要 {} 包裹）
+    // 普通可打印字符（直接使用字符本身）
+    // VRime 对于普通可打印字符，即使有 Shift，也直接使用字符本身
+    // 因为 Shift 的效果已经体现在字符中（例如 'A' vs 'a', '!' vs '1'）
     if (rime_key >= 32 && rime_key <= 126) {
-        if (modifiers == 0) {
-            // 直接使用字符
+        // 只考虑 Shift 修饰符，Ctrl/Alt 需要特殊处理
+        if (modifiers == 0 || modifiers == 1) {
+            // 无修饰符或只有 Shift：直接使用字符
             buffer[0] = (char)rime_key;
             buffer[1] = '\0';
             return;
         }
-        // 有修饰符，需要包裹
+        // 有 Ctrl/Alt：需要包装
         key_name = (const char[]){(char)rime_key, '\0'};
     } else {
         // 特殊键，使用 RIME_KEY_MAP
