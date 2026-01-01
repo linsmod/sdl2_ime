@@ -673,7 +673,7 @@ static void simple_ime_render_status(SDL_Renderer *renderer, SimpleIME *ime) {
     int show_candidates = simple_ime_get_candidate_window(ime, &cand_window) && cand_window.num_candidates > 0;
 
     // 只有在没有候选词时才显示状态指示器
-    if (!show_candidates) {
+    if (!show_candidates||1) {
         // 绘制蓝色背景
         SDL_SetRenderDrawColor(renderer, 0, 100, 200, 255);
         SDL_RenderFillRect(renderer, &ime->status_rect);
