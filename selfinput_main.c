@@ -1,349 +1,449 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
-#include <rime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdbool.h>
 
 #include "simple_ime.h"
 
 // 窗口和界面常量
 const int WINDOW_WIDTH = 1400;
 const int WINDOW_HEIGHT = 700;
+const int FONT_SIZE = 24;
+const int CANDIDATE_FONT_SIZE = 20;
+const int INPUT_BOX_WIDTH = 500;
+const int INPUT_BOX_HEIGHT = 50;
 
-// 全局变量
-RimeApi *api = NULL;
+// 字体路径
+const char* FONT_PATHS[] = {
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    NULL
+};
 
-// 初始化 Rime（使用本地静态库）
-static int init_rime(void) {
-  printf("\n=== Rime 初始化（静态构建） ===\n");
-
-  // 使用 rime_input_lib 的初始化函数
-  RimeInitStatus status = rime_input_init(NULL, NULL, NULL);
-  if (status != RIME_INIT_SUCCESS) {
-    fprintf(stderr, "错误: Rime 初始化失败 (status=%d)\n", status);
-    return 0;
-  }
-
-  // 获取 API 指针
-  api = rime_get_api();
-  if (!api) {
-    fprintf(stderr, "错误: 无法获取 Rime API\n");
-    return 0;
-  }
-
-  printf("共享数据目录: %s\n", api->get_shared_data_dir());
-  printf("用户数据目录: %s\n", api->get_user_data_dir());
-
-  // 部署在初始化时自动完成
-
-  // 获取可用的 schema 列表
-  RimeSchemaList schema_list = {0};
-  if (api->get_schema_list(&schema_list)) {
-    printf("\n可用的输入方案:\n");
-    for (size_t i = 0; i < schema_list.size; i++) {
-      printf("  - %s (%s)\n", schema_list.list[i].schema_id,
-             schema_list.list[i].name);
+// 加载字体
+TTF_Font* load_font(int size) {
+    for (int i = 0; FONT_PATHS[i] != NULL; i++) {
+        TTF_Font *font = TTF_OpenFont(FONT_PATHS[i], size);
+        if (font) {
+            printf("使用字体: %s\n", FONT_PATHS[i]);
+            return font;
+        }
     }
-    api->free_schema_list(&schema_list);
-  }
-
-  printf("\n=== Rime 初始化完成 ===\n\n");
-  return 1;
+    return NULL;
 }
 
-// 关闭 Rime
-static void shutdown_rime(void) {
-  if (api) {
-    api->finalize();
-    api = NULL;
-  }
+// 渲染文本
+void render_text(SDL_Renderer *renderer, TTF_Font *font, const char *text,
+                 int x, int y, SDL_Color color) {
+    if (!text || strlen(text) == 0) return;
+
+    SDL_Surface *surface = TTF_RenderUTF8_Blended(font, text, color);
+    if (surface) {
+        SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
+        if (texture) {
+            SDL_Rect destRect = {x, y, surface->w, surface->h};
+            SDL_RenderCopy(renderer, texture, NULL, &destRect);
+            SDL_DestroyTexture(texture);
+        }
+        SDL_FreeSurface(surface);
+    }
 }
 
-// 主函数
+// 渲染输入框（由应用程序负责）
+void render_input_box(SDL_Renderer *renderer, SDL_Rect *input_rect, const char *text,
+                      TTF_Font *font, int cursor_visible) {
+    if (!input_rect) return;
+
+    // 绘制输入框背景和边框
+    SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
+    SDL_RenderFillRect(renderer, input_rect);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderDrawRect(renderer, input_rect);
+
+    // 显示输入文本
+    if (text && strlen(text) > 0) {
+        SDL_Color text_color = {0, 0, 0, 255};
+        render_text(renderer, font, text, input_rect->x + 10,
+                    input_rect->y + 12, text_color);
+    }
+
+    // 计算光标位置
+    int text_w, text_h;
+    TTF_SizeUTF8(font, text ? text : "", &text_w, &text_h);
+    int cursor_x = input_rect->x + 10 + text_w;
+    int cursor_y = input_rect->y + 12;
+
+    // 绘制光标
+    if (cursor_visible) {
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_Rect cursor_rect = {cursor_x, cursor_y, 2, text_h};
+        SDL_RenderFillRect(renderer, &cursor_rect);
+    }
+}
+
+// 判断一个字节是否是 UTF-8 字符的起始字节
+bool is_utf8_start(unsigned char b) {
+    return (b & 0x80) == 0 ||        // ASCII
+           (b & 0xE0) == 0xC0 ||     // 2-byte start
+           (b & 0xF0) == 0xE0 ||     // 3-byte start
+           (b & 0xF8) == 0xF0;       // 4-byte start
+}
+
+// 计算 UTF-8 字符串中的 Unicode 码点数量（字符数）
+size_t utf8_strlen(const char *s) {
+    if (!s) return 0;
+    size_t count = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (is_utf8_start(*p)) {
+            count++;
+        }
+        p++;
+    }
+    return count;
+}
+
+// 删除 UTF-8 字符串的最后一个字符（原地修改）
+void delete_last_utf8_char(char *str) {
+    if (str == NULL) return;
+    size_t len = strlen(str);
+    if (len == 0) return;
+
+    // 从末尾向前找第一个起始字节
+    size_t i = len - 1;
+    while (i > 0 && !is_utf8_start((unsigned char)str[i])) {
+        i--;
+    }
+    // 此时 str[i] 是最后一个字符的起始位置
+    str[i] = '\0';
+}
+
 int main(int argc, char *argv[]) {
-  printf("=== SDL 自主输入法程序 ===\n\n");
+    printf("=== 演示：SDL2集成输入法程序（基于 SimpleIME） ===\n\n");
 
-  // 初始化 Rime
-  if (!init_rime()) {
-    fprintf(stderr, "Rime 初始化失败\n");
-    return 1;
-  }
-
-  // 初始化 SDL
-  if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-    fprintf(stderr, "SDL 初始化失败: %s\n", SDL_GetError());
-    shutdown_rime();
-    return 1;
-  }
-
-  // 禁用 SDL 的系统输入法（IME），使用我们自己的 Rime 输入法
-  SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
-  SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
-  SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
-
-  // 初始化 SDL_ttf
-  if (TTF_Init() < 0) {
-    fprintf(stderr, "SDL_ttf 初始化失败: %s\n", TTF_GetError());
-    SDL_Quit();
-    shutdown_rime();
-    return 1;
-  }
-
-  // 创建窗口
-  SDL_Window *window = SDL_CreateWindow(
-      "SDL 自主输入法 - 基于 Rime", SDL_WINDOWPOS_CENTERED,
-      SDL_WINDOWPOS_CENTERED, WINDOW_WIDTH, WINDOW_HEIGHT, SDL_WINDOW_SHOWN);
-
-  if (!window) {
-    fprintf(stderr, "窗口创建失败: %s\n", SDL_GetError());
-    TTF_Quit();
-    SDL_Quit();
-    shutdown_rime();
-    return 1;
-  }
-
-  // 创建渲染器
-  SDL_Renderer *renderer = SDL_CreateRenderer(
-      window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-
-  if (!renderer) {
-    fprintf(stderr, "渲染器创建失败: %s\n", SDL_GetError());
-    SDL_DestroyWindow(window);
-    TTF_Quit();
-    SDL_Quit();
-    shutdown_rime();
-    return 1;
-  }
-
-  // 明确禁用 SDL 的文本输入，确保不使用系统输入法
-  // 独立程序只需要接收原始键盘事件
-  SDL_StopTextInput();
-
-  // 加载字体
-  const char *font_paths[] = {
-      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-      "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-      "/usr/share/fonts/truetype/arphic/uming.ttc",
-      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", NULL};
-
-  TTF_Font *font = NULL;
-  for (int i = 0; font_paths[i] != NULL; i++) {
-    font = TTF_OpenFont(font_paths[i], FONT_SIZE);
-    if (font) {
-      printf("使用字体: %s\n", font_paths[i]);
-      break;
+    // 初始化 SDL
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+        fprintf(stderr, "SDL 初始化失败: %s\n", SDL_GetError());
+        return 1;
     }
-  }
 
-  if (!font) {
-    fprintf(stderr, "警告: 无法加载中文字体\n");
-    font = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                        FONT_SIZE);
+    // 禁用系统输入法
+    SDL_SetHint(SDL_HINT_IME_INTERNAL_EDITING, "0");
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
+    SDL_StopTextInput();
+
+    // 初始化 SDL_ttf
+    if (TTF_Init() < 0) {
+        fprintf(stderr, "SDL_ttf 初始化失败: %s\n", TTF_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    // 初始化输入法
+    if (!simple_ime_init()) {
+        fprintf(stderr, "输入法初始化失败\n");
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    // 创建窗口
+    SDL_Window *window = SDL_CreateWindow(
+        "演示：SDL2集成输入法 - 基于 SimpleIME", SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED, WINDOW_WIDTH, WINDOW_HEIGHT, SDL_WINDOW_SHOWN);
+
+    if (!window) {
+        fprintf(stderr, "窗口创建失败: %s\n", SDL_GetError());
+        simple_ime_shutdown();
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    // 创建渲染器
+    SDL_Renderer *renderer = SDL_CreateRenderer(
+        window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+
+    if (!renderer) {
+        fprintf(stderr, "渲染器创建失败: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        simple_ime_shutdown();
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+
+    // 加载字体
+    TTF_Font *font = load_font(FONT_SIZE);
     if (!font) {
-      SDL_DestroyRenderer(renderer);
-      SDL_DestroyWindow(window);
-      TTF_Quit();
-      SDL_Quit();
-      shutdown_rime();
-      return 1;
+        fprintf(stderr, "警告: 无法加载字体\n");
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        simple_ime_shutdown();
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
     }
-  }
 
-  TTF_Font *candidate_font = TTF_OpenFont(
-      font_paths[0] ? font_paths[0]
-                    : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-      CANDIDATE_FONT_SIZE);
-  if (!candidate_font) {
-    candidate_font = font;
-  }
+    // === 应用程序管理的输入框 ===
+    // 输入框位置和大小
+    SDL_Rect input_rect = {(WINDOW_WIDTH - INPUT_BOX_WIDTH) / 2, 200, INPUT_BOX_WIDTH, INPUT_BOX_HEIGHT};
+    
+    // 最大输入字符数（Unicode字符数）
+    #define MAX_INPUT_LEN 100
+    
+    // 文本缓冲区（由应用程序管理）
+    char *input_text = strdup("");
+    
+    // === 消息队列 ===
+    #define MAX_MESSAGES 5
+    #define MAX_MESSAGE_LEN 128
+    
+    // 消息队列结构
+    typedef struct {
+        char messages[MAX_MESSAGES][MAX_MESSAGE_LEN];
+        int count;
+        int start;  // 循环队列起始位置
+    } MessageQueue;
+    
+    MessageQueue msg_queue = {0};
+    
+    // 添加消息到队列
+    void add_message(MessageQueue *queue, const char *msg) {
+        if (!msg || !queue) return;
+        
+        // 将消息添加到队列末尾
+        int index = (queue->start + queue->count) % MAX_MESSAGES;
+        strncpy(queue->messages[index], msg, MAX_MESSAGE_LEN - 1);
+        queue->messages[index][MAX_MESSAGE_LEN - 1] = '\0';
+        
+        // 如果队列已满，移除最旧的消息
+        if (queue->count < MAX_MESSAGES) {
+            queue->count++;
+        } else {
+            queue->start = (queue->start + 1) % MAX_MESSAGES;
+        }
+    }
+    
+    // 渲染消息队列
+    void render_messages(SDL_Renderer *renderer, TTF_Font *font, MessageQueue *queue, int x, int y) {
+        if (!queue || queue->count == 0) return;
+        
+        SDL_Color msg_color = {150, 150, 150, 255};
+        int line_height = 24;
+        
+        // 从旧到新显示消息，最新的在最下面
+        for (int i = 0; i < queue->count; i++) {
+            int index = (queue->start + i) % MAX_MESSAGES;
+            int msg_y = y + i * line_height;
+            render_text(renderer, font, queue->messages[index], x, msg_y, msg_color);
+        }
+    }
+    
+    // 创建输入法（应用程序提供位置、字体、文本指针）
+    // 状态指示器相对于输入框的偏移：右侧10像素，垂直对齐
+    void commit_callback(const char *text, const char* type, void *userdata) {
+        // 文本提交回调，将文本追加到输入缓冲区
+        printf("[commit_callback] 提交文本: type='%s', text='%s'\n", type ? type : "NULL", text ? text : "NULL");
+        if (text) {
+            // 检查当前字符数
+            size_t current_char_count = utf8_strlen(input_text);
+            printf("[commit_callback] 当前字符数: %zu, 最大允许: %d\n", current_char_count, MAX_INPUT_LEN);
+            
+            // 计算要添加的文本的字符数
+            size_t added_char_count = utf8_strlen(text);
+            size_t new_char_count = current_char_count + added_char_count;
+            
+            // 限制输入长度
+            if (new_char_count > MAX_INPUT_LEN) {
+                printf("[commit_callback] 输入超过最大长度限制，忽略\n");
+                return;
+            }
+            
+            // 追加文本
+            size_t old_len = strlen(input_text);
+            size_t add_len = strlen(text);
+            input_text = (char*)realloc(input_text, old_len + add_len + 1);
+            strcpy(input_text + old_len, text);
+            printf("[commit_callback] 追加文本到缓冲区成功，新缓冲区长度: %zu, 字符数: %zu\n", 
+                   strlen(input_text), utf8_strlen(input_text));
+        }
+    };
+    
+    SimpleIME *ime = simple_ime_create(font, &input_rect, INPUT_BOX_WIDTH + 10, 0);
+    if (!ime) {
+        fprintf(stderr, "输入法创建失败\n");
+        if (input_text) free(input_text);
+        TTF_CloseFont(font);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        simple_ime_shutdown();
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
 
-  // 创建文本输入框
-  InputMethodEditor *input_box = create_text_input_box(
-      (WINDOW_WIDTH - INPUT_BOX_WIDTH) / 2, 200, font, candidate_font);
+    // 输入框焦点状态
+    int input_focused = 1;
+    bool get_input_focused(){
+        return input_focused;
+    };
+    ime->on_composing_commit = commit_callback;
+    ime->is_inputable_fn = get_input_focused;
+    
+    // 默认激活输入法
+    simple_ime_set_active(ime, 1);
 
-  if (!input_box) {
-    fprintf(stderr, "错误: 无法创建输入框\n");
+    printf("\n=== 程序已启动 ===\n");
+    printf("说明: 本程序使用 SimpleIME 输入法引擎，不依赖系统输入法\n");
+    printf("\n操作说明:\n");
+    printf("  - 输入框默认激活，可直接输入\n");
+    printf("  - 直接输入拼音进行中文输入\n");
+    printf("  - 数字键 1-9: 选择候选词\n");
+    printf("  - 空格键: 选择第一个候选词\n");
+    printf("  - 回车键: 提交当前输入并发送消息\n");
+    printf("  - Backspace: 删除字符\n");
+    printf("  - ESC: 退出程序\n");
+    printf("  - 上下键: 选择候选词\n");
+    printf("  - Shift释放: 切换中英文模式\n");
+    printf("  - 点击[简/繁/EN]框: 切换简繁体或查看状态\n");
+    printf("\n");
+
+    // 主循环
+    int running = 1;
+    Uint32 last_time = SDL_GetTicks();
+    Uint32 last_cursor_blink = 0;
+    int cursor_visible = 1;
+    
+    // 辅助函数：同步设置输入框焦点和输入法激活状态
+    void set_input_focus(int focused) {
+        if (input_focused == focused) return;
+        input_focused = focused;
+        simple_ime_set_active(ime, focused);
+        printf("[程序] 输入框%s焦点\n", focused ? "获得" : "失去");
+    }
+
+    while (running) {
+        Uint32 current_time = SDL_GetTicks();
+        Uint32 delta_time = current_time - last_time;
+        last_time = current_time;
+        
+        // 光标闪烁
+        if (current_time - last_cursor_blink > 500) {
+            cursor_visible = !cursor_visible;
+            last_cursor_blink = current_time;
+        }
+        
+        // 处理事件
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            // 鼠标点击事件：让输入法处理
+            if (event.type == SDL_MOUSEBUTTONDOWN) {
+                simple_ime_onmousedown(ime, &event.button);
+            }
+
+            if (event.type == SDL_QUIT) {
+                running = 0;
+            } else if (event.type == SDL_KEYDOWN) {
+                // 如果输入框激活，让输入法处理
+                if (simple_ime_onkeydown(ime, &event.key)) {
+                    continue;
+                }
+                
+                // ESC退出程序
+                if (event.key.keysym.sym == SDLK_ESCAPE) {
+                    running = 0;
+                    continue;
+                }
+                // 回车键处理
+                else if (event.key.keysym.sym == SDLK_RETURN) {
+                    if (input_focused) {
+                        // 输入框已激活，发送消息到控制台
+                        printf("[程序] 发送消息: '%s'\n", input_text);
+                        
+                        // 添加消息到队列
+                        if (strlen(input_text) > 0) {
+                            char msg_display[MAX_MESSAGE_LEN];
+                            snprintf(msg_display, sizeof(msg_display), "发送: %s", input_text);
+                            add_message(&msg_queue, msg_display);
+                        }
+                        
+                        // 清空输入框
+                        free(input_text);
+                        input_text = strdup("");
+                    } else {
+                        // 输入框未激活，激活输入框
+                        set_input_focus(1);
+                    }
+                    continue;
+                }
+                // BackSpace键处理
+                else if (event.key.keysym.sym == SDLK_BACKSPACE && input_focused) {
+                    // 删除最后一个字符
+                    delete_last_utf8_char(input_text);
+                    printf("[程序] 删除字符，当前内容: '%s'\n", input_text);
+                    continue;
+                }
+            } else if (event.type == SDL_KEYUP) {
+                // 如果输入框激活，让输入法处理KEYUP
+                simple_ime_onkeyup(ime, &event.key);
+            } else if (event.type == SDL_MOUSEMOTION) {
+                // 让输入法处理鼠标移动事件（用于hover效果）
+                simple_ime_onmousemove(ime, &event.motion);
+            } else if (event.type == SDL_MOUSEBUTTONUP) {
+                // 让输入法处理鼠标释放事件
+                if (simple_ime_onmouseup(ime, &event.button)) {
+                    continue;
+                }
+            }
+        }
+
+        // 清屏
+        SDL_SetRenderDrawColor(renderer, 240, 240, 240, 255);
+        SDL_RenderClear(renderer);
+        
+        // 更新输入法状态 - 始终激活
+        simple_ime_update(ime);
+        render_input_box(renderer, &input_rect, input_text, font, cursor_visible);
+        
+        // 渲染标题
+        render_text(renderer, font, "演示：SDL2集成输入法 (基于 SimpleIME)",
+                    (WINDOW_WIDTH - 400) / 2, 80, (SDL_Color){50, 50, 50, 255});
+
+        // 渲染当前文本
+        char info_text[512];
+        snprintf(info_text, sizeof(info_text), "当前输入: %s", input_text);
+        render_text(renderer, font, info_text, 100, 350, (SDL_Color){100, 100, 100, 255});
+
+        // 渲染提示
+        render_text(renderer, font, "提示: 直接输入拼音，使用数字键选择候选词", 100,
+                    400, (SDL_Color){150, 150, 150, 255});
+
+        // 渲染消息队列（在输入框下方）
+        render_messages(renderer, font, &msg_queue, input_rect.x, input_rect.y + input_rect.h + 10);
+        
+        // === 输入法渲染候选词和状态指示器 ===
+        simple_ime_render(renderer, ime);
+        
+        SDL_RenderPresent(renderer);
+    }
+
+    // 清理
+    simple_ime_destroy(ime);
+    if (input_text) free(input_text);
     TTF_CloseFont(font);
-    if (candidate_font != font)
-      TTF_CloseFont(candidate_font);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
+    simple_ime_shutdown();
     TTF_Quit();
     SDL_Quit();
-    shutdown_rime();
-    return 1;
-  }
 
-  printf("\n=== 程序已启动 ===\n");
-  printf("说明: 本程序使用 Rime 输入法引擎，不依赖系统输入法\n");
-  printf("\n操作说明:\n");
-  printf("  - 直接输入拼音进行中文输入\n");
-  printf("  - 数字键 1-9: 选择候选词\n");
-  printf("  - 空格键: 选择第一个候选词\n");
-  printf("  - 回车键: 提交当前输入\n");
-  printf("  - Backspace: 删除字符\n");
-  printf("  - ESC: 取消当前输入\n");
-  printf("  - 上下键: 选择候选词\n");
-  printf("  - Ctrl+Space: 切换中英文模式\n");
-  printf("  - 点击[简/繁]框: 切换简繁体\n");
-  printf("  - 点击[SHIFT]按钮: 切换中英文模式\n");
-  printf("\n");
-
-  // 主循环
-  int running = 1;
-  Uint32 last_time = SDL_GetTicks();
-
-  while (running) {
-    Uint32 current_time = SDL_GetTicks();
-    Uint32 delta_time = current_time - last_time;
-    last_time = current_time;
-
-    // 处理事件
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) {
-      if (event.type == SDL_QUIT) {
-        running = 0;
-      } else if (event.type == SDL_KEYDOWN) {
-        printf("[DEBUG] KEYDOWN: keycode=%d, scancode=%d\n",
-               event.key.keysym.sym, event.key.keysym.scancode);
-        handle_key_event(input_box, &event.key);
-      } else if (event.type == SDL_KEYUP) {
-        // Shift 键抬起时切换中英文模式并释放按钮效果（但如果有组合键则不切换）
-        if (event.key.keysym.sym == SDLK_LSHIFT ||
-            event.key.keysym.sym == SDLK_RSHIFT) {
-          input_box->shift_pressed = 0;
-          // 检查是否有其他修饰键（Ctrl、Alt等），如果有则不切换模式
-          if (!(event.key.keysym.mod & (KMOD_CTRL | KMOD_ALT))) {
-            // 在 Shift 键抬起时切换中英文模式
-            int current_mode = rime_input_get_option(input_box->session_id, "ascii_mode");
-            int new_mode = current_mode ? 0 : 1;
-            rime_input_set_option(input_box->session_id, "ascii_mode", new_mode);
-            printf("[INFO] Toggle input mode on KEYUP: %s mode (ascii_mode=%d)\n",
-                   new_mode == 0 ? "中文" : "英文", new_mode);
-            // 如果正在输入拼音，取消输入
-            if (input_box->composition_active) {
-              rime_input_clear(input_box->session_id);
-              update_from_rime_result(input_box);
-            }
-          } else {
-            printf("[DEBUG] Shift released with modifiers, not toggling mode\n");
-          }
-        }
-      } else if (event.type == SDL_MOUSEBUTTONDOWN) {
-        // 鼠标左键点击
-        if (event.button.button == SDL_BUTTON_LEFT) {
-          int mouse_x = event.button.x;
-          int mouse_y = event.button.y;
-          SDL_Rect *rect = &input_box->status_rect;
-
-          // 检查是否点击了状态指示器
-          if (mouse_x >= rect->x && mouse_x <= rect->x + rect->w &&
-              mouse_y >= rect->y && mouse_y <= rect->y + rect->h) {
-            // 检查是否在英文模式下，如果是则不允许切换简繁体
-            int ascii_mode =
-                rime_input_get_option(input_box->session_id, "ascii_mode");
-            if (ascii_mode == 1) {
-              printf("[INFO] 在英文模式下不允许切换简繁体\n");
-            } else {
-              // 切换简繁体
-              int current_simplification = rime_input_get_option(
-                  input_box->session_id, "simplification");
-              int new_simplification = current_simplification ? 0 : 1;
-              rime_input_set_option(input_box->session_id, "simplification",
-                                    new_simplification);
-              printf("[INFO] Toggle simplification: %s (simplification=%d)\n",
-                     new_simplification == 1 ? "简体" : "繁体",
-                     new_simplification);
-
-              // 如果正在输入拼音，清空输入
-              if (input_box->composition_active) {
-                rime_input_clear(input_box->session_id);
-                update_from_rime_result(input_box);
-              }
-            }
-          }
-
-          // 检查是否点击了 SHIFT 按钮
-          SDL_Rect *shift_rect = &input_box->shift_rect;
-          if (mouse_x >= shift_rect->x && mouse_x <= shift_rect->x + shift_rect->w &&
-              mouse_y >= shift_rect->y && mouse_y <= shift_rect->y + shift_rect->h) {
-            input_box->shift_pressed = 1;
-
-            // 切换中英文输入模式
-            int current_mode = rime_input_get_option(input_box->session_id, "ascii_mode");
-            int new_mode = current_mode ? 0 : 1;
-            rime_input_set_option(input_box->session_id, "ascii_mode", new_mode);
-            printf("[INFO] Toggle input mode via SHIFT button: %s mode (ascii_mode=%d)\n",
-                   new_mode == 0 ? "中文" : "英文", new_mode);
-
-            // 如果正在输入拼音，清空输入
-            if (input_box->composition_active) {
-              rime_input_clear(input_box->session_id);
-              update_from_rime_result(input_box);
-            }
-          }
-        }
-      } else if (event.type == SDL_MOUSEBUTTONUP) {
-        // 鼠标抬起时释放 SHIFT 按钮
-        if (event.button.button == SDL_BUTTON_LEFT) {
-          input_box->shift_pressed = 0;
-        }
-      }
-    }
-
-    // 更新
-    update_cursor(input_box, delta_time);
-
-    // 清屏
-    SDL_SetRenderDrawColor(renderer, 240, 240, 240, 255);
-    SDL_RenderClear(renderer);
-
-    // 渲染标题
-    render_text(renderer, font, "SDL 自主输入法 (基于 Rime)",
-                (WINDOW_WIDTH - 400) / 2, 80, (Color){50, 50, 50, 255});
-
-    // 渲染状态指示器（EN/简/繁）
-    render_status_indicator(renderer, input_box);
-
-    // 渲染 SHIFT 按钮
-    render_shift_button(renderer, input_box);
-
-    // 渲染输入框
-    render_text_input_box(renderer, input_box);
-
-    // 渲染当前文本
-    char info_text[512];
-    snprintf(info_text, sizeof(info_text), "当前输入: %s", input_box->text);
-    render_text(renderer, font, info_text, 100, 350, (Color){100, 100, 100, 255});
-
-    // 渲染提示
-    render_text(renderer, font, "提示: 直接输入拼音，使用数字键选择候选词", 100,
-                400, (Color){150, 150, 150, 255});
-
-    // 显示当前输入方案
-    const char *schema_id =
-        rime_input_get_current_schema(input_box->session_id);
-    char schema_text[256];
-    snprintf(schema_text, sizeof(schema_text), "当前方案: %s",
-             schema_id ? schema_id : "未知");
-    render_text(renderer, font, schema_text, 100, 450, (Color){150, 150, 150, 255});
-
-    SDL_RenderPresent(renderer);
-  }
-
-  // 清理
-  destroy_text_input_box(input_box);
-  TTF_CloseFont(font);
-  if (candidate_font != font)
-    TTF_CloseFont(candidate_font);
-  SDL_DestroyRenderer(renderer);
-  SDL_DestroyWindow(window);
-  TTF_Quit();
-  SDL_Quit();
-  shutdown_rime();
-
-  printf("\n=== 程序退出 ===\n");
-  return 0;
+    printf("\n=== 程序退出 ===\n");
+    return 0;
 }
