@@ -687,53 +687,94 @@ static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime)
         return;
     }
 
-    // 候选词背景
-    SDL_Rect cand_rect = ime->candidate_rect;
-    SDL_SetRenderDrawColor(renderer, 255, 250, 240, 255);
-    SDL_RenderFillRect(renderer, &cand_rect);
-    SDL_SetRenderDrawColor(renderer, 200, 180, 150, 255);
-    SDL_RenderDrawRect(renderer, &cand_rect);
-
-    // 显示preedit（在候选词上方）
+    // 计算自适应高度
+    int required_height = 16;  // 基础高度（上下边距）
+    
+    // Preedit 高度
+    int preedit_height = 0;
     if (window.preedit && strlen(window.preedit) > 0) {
-        SDL_Color preedit_color = {0, 0, 0, 255};
-        SDL_Surface *preedit_surface = TTF_RenderUTF8_Blended(ime->font, window.preedit, preedit_color);
-        if (preedit_surface) {
-            SDL_Texture *preedit_texture = SDL_CreateTextureFromSurface(renderer, preedit_surface);
-            if (preedit_texture) {
-                SDL_Rect preedit_destRect = {cand_rect.x + 10, cand_rect.y + 5, preedit_surface->w, preedit_surface->h};
-                SDL_RenderCopy(renderer, preedit_texture, NULL, &preedit_destRect);
-                SDL_DestroyTexture(preedit_texture);
-            }
-            SDL_FreeSurface(preedit_surface);
-        }
+        int w, h;
+        TTF_SizeUTF8(ime->font, window.preedit, &w, &h);
+        preedit_height = h + 8;  // 文字高度 + 下边距
+        required_height += preedit_height;
     }
-
-    // 显示候选词
+    
+    // 分隔线高度
+    if (window.preedit && strlen(window.preedit) > 0) {
+        required_height += 1 + 8;  // 分隔线(1px) + 间距
+    }
+    
+    // 候选词高度
     char cand_text[1024] = {0};
     int offset = 0;
     int max_display = (window.num_candidates > 5) ? 5 : window.num_candidates;
+    
     for (int i = 0; i < max_display; i++) {
         char item[64];
-        snprintf(item, sizeof(item), "%d.%s ", i + 1, window.candidates[i].text);
+        snprintf(item, sizeof(item), "%d·%s ", i + 1, window.candidates[i].text);
         if (offset + strlen(item) < sizeof(cand_text)) {
             strcat(cand_text + offset, item);
             offset += strlen(item);
         }
     }
+    
+    int cand_text_w, cand_text_h;
+    TTF_SizeUTF8(ime->font, cand_text, &cand_text_w, &cand_text_h);
+    required_height += cand_text_h + 8;  // 候选词高度 + 下边距
+    
+    // 更新候选框高度（自适应）
+    ime->candidate_rect.h = required_height;
+    
+    // 商业化配色方案（参考微软输入法）
+    // 背景：白色，边框：浅灰色，高亮：浅蓝色
+    SDL_Rect cand_rect = ime->candidate_rect;
+    
+    // 白色背景
+    SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
+    SDL_RenderFillRect(renderer, &cand_rect);
+    
+    // 浅灰色边框
+    SDL_SetRenderDrawColor(renderer, 220, 220, 220, 255);
+    SDL_RenderDrawRect(renderer, &cand_rect);
 
-    SDL_Color sdl_color = {0, 100, 200, 255};
-    SDL_Surface *surface = TTF_RenderUTF8_Blended(ime->font, cand_text, sdl_color);
-    if (surface) {
-        SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
-        if (texture) {
-            // 候选词显示在preedit下方（如果preedit存在）或顶部
-            int cand_y = (window.preedit && strlen(window.preedit) > 0) ? cand_rect.y + 35 : cand_rect.y + 10;
-            SDL_Rect destRect = {cand_rect.x + 10, cand_y, surface->w, surface->h};
-            SDL_RenderCopy(renderer, texture, NULL, &destRect);
-            SDL_DestroyTexture(texture);
+    int y_offset = 8;  // 顶部边距
+
+    // 显示 preedit（独立区域，深灰色文字）
+    if (window.preedit && strlen(window.preedit) > 0) {
+        SDL_Color preedit_color = {51, 51, 51, 255};  // 深灰色
+        SDL_Surface *preedit_surface = TTF_RenderUTF8_Blended(ime->font, window.preedit, preedit_color);
+        if (preedit_surface) {
+            SDL_Texture *preedit_texture = SDL_CreateTextureFromSurface(renderer, preedit_surface);
+            if (preedit_texture) {
+                SDL_Rect preedit_destRect = {cand_rect.x + 12, cand_rect.y + y_offset, preedit_surface->w, preedit_surface->h};
+                SDL_RenderCopy(renderer, preedit_texture, NULL, &preedit_destRect);
+                SDL_DestroyTexture(preedit_texture);
+                y_offset += preedit_surface->h + 8;  // 更新 y 偏移
+            }
+            SDL_FreeSurface(preedit_surface);
         }
-        SDL_FreeSurface(surface);
+    }
+
+    // 分隔线（preedit 和候选词之间）
+    if (window.preedit && strlen(window.preedit) > 0) {
+        SDL_SetRenderDrawColor(renderer, 235, 235, 235, 255);  // 浅灰色分隔线
+        SDL_Rect separator = {cand_rect.x + 8, cand_rect.y + y_offset, cand_rect.w - 16, 1};
+        SDL_RenderFillRect(renderer, &separator);
+        y_offset += 8;  // 分隔线后增加间距
+    }
+
+    // 绘制候选词文字（深灰色，类似微软输入法）
+    SDL_Color cand_color = {51, 51, 51, 255};  // 深灰色
+    SDL_Surface *cand_surface = TTF_RenderUTF8_Blended(ime->font, cand_text, cand_color);
+    if (cand_surface) {
+        SDL_Texture *cand_texture = SDL_CreateTextureFromSurface(renderer, cand_surface);
+        if (cand_texture) {
+            int cand_y = (window.preedit && strlen(window.preedit) > 0) ? cand_rect.y + y_offset : cand_rect.y + 12;
+            SDL_Rect destRect = {cand_rect.x + 12, cand_y, cand_surface->w, cand_surface->h};
+            SDL_RenderCopy(renderer, cand_texture, NULL, &destRect);
+            SDL_DestroyTexture(cand_texture);
+        }
+        SDL_FreeSurface(cand_surface);
     }
 }
 
