@@ -1,0 +1,7 @@
+  调试步骤
+  删除日志  rm /tmp/testsdl_input_rime.INFO*
+  编译 make
+  运行 ./sdl_input
+  看日志  cat /tmp/sdl_input.INFO
+
+  rm -f /tmp/sdl_input.INFO* && make clean && make && ./sdl_input && cat /tmp/sdl_input.INFO

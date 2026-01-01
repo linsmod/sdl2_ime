@@ -1,0 +1,5 @@
+distribution:
+  app_name: "sdl_input"
+  distribution_name: "SDL Self Input"
+  distribution_code_name: "sdl_input"
+  distribution_version: "1.0.0"
