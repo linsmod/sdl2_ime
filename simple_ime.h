@@ -21,7 +21,7 @@ typedef enum {
 // 候选词信息
 typedef struct {
     int index;              // 候选词索引 (0-based)
-    const char *text;       // 候选词文本
+    char *text;       // 候选词文本
 } ImeCandidate;
 
 
@@ -44,7 +44,7 @@ typedef struct {
 // 简化的输入法上下文结构
 typedef struct {
     uint64_t session_id;     // Rime会话ID
-    int is_active;           // 输入框是否激活
+    bool is_active;
     bool max_preedit_exceeded; // 是否超过最大预编辑长度限制
     TTF_Font *font;         // 字体指针（由应用提供）
     
@@ -57,6 +57,7 @@ typedef struct {
     
     // 内部状态
     int exclusive_shift;     // Shift是否单独按下（用于切换语言）
+    bool candinates_shown;
     
     // 回调函数指针（由应用程序提供）
     void (*on_composing_commit)(const char *text,const char* type, void *userdata);  // 文本提交时的回调

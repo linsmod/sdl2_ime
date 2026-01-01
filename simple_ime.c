@@ -430,13 +430,20 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event) {
             printf("[DEBUG] Max preedit length exceeded, simulate_key_sequence ignored \n");
         }
         else{
-            // 构建 Rime 键序列
+            {
+                // 在当前按键尚未发送时，检查是否有候选词显示
+                RimeContext context;
+                RIME_STRUCT_INIT(RimeContext, context);
+                rime_api->get_context(ime->session_id, &context);
+                ime->candinates_shown = context.composition.length > 0 || context.composition.preedit;
+                rime_api->free_context(&context);
+            }
             char key_sequence[64];
             build_rime_key_sequence(rime_key, modifiers, key_sequence, sizeof(key_sequence));
 
             // 调用 Rime 的 simulate_key_sequence
             Bool processed = rime_api->simulate_key_sequence(ime->session_id, key_sequence);
-            printf("[DEBUG] Rime simulate_key_sequence: '%s', processed=%d\n", key_sequence, processed);
+            printf("[DEBUG] KEYDOWN Rime simulate_key_sequence: '%s', processed=%d\n", key_sequence, processed);
         }
     }
 
@@ -466,6 +473,7 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event) {
         }
         rime_api->free_commit(&commit);
         rime_api->free_context(&context);
+        ime->candinates_shown = 0;
         return true;
     }
     // RIME_STATE_COMPOSING = 1: 显示候选词（composition 有内容）
@@ -478,19 +486,22 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event) {
             ime->max_preedit_exceeded = 0;
         }
         rime_api->free_context(&context);
+        printf("[DEBUG] IME still composing and waiting for more keys.\n");
         return true; // composing
     }
     // RIME_STATE_IDLE = 0: UNHANDLED - 应用程序 fallback 处理
     // 参考 VRime: Fallback 策略 - 可打印字符直接插入，BackSpace 删除，Return 换行
     else {
+        bool handled = ime->candinates_shown;
         // // Fallback 策略 1: 可打印字符直接插入
         // // 参考 VRime: if (result.state === 3 && isPrintable(rimeKey)) { insert(rimeKey); }
         if (rime_key >= 32 && rime_key <= 126) {
             // 可打印字符，插入到文本缓冲区
             if (ime->on_composing_commit) {
                 char text[2] = {(char)rime_key, '\0'};
-                ime->on_composing_commit(text, "normal", event);
+3                ime->on_composing_commit(text, "normal", event);
             }
+            printf("[DEBUG] IME 提交伪合成\n");
             // 关闭编辑器
         }
         else {
@@ -507,7 +518,12 @@ bool simple_ime_onkeydown(SimpleIME *ime, SDL_KeyboardEvent *event) {
             else if (rime_key == 0xff0d) {  // Return
                 printf("[DEBUG] 应用程序自身应该处理 Return\n");
             }
+            else{
+                printf("[DEBUG] 应用程序自身应该处理其他按键\n");
+            }
         }
+        rime_api->free_context(&context);
+        return handled;
     }
     rime_api->free_context(&context);
     return false;
@@ -546,23 +562,26 @@ bool simple_ime_onkeyup(SimpleIME *ime, SDL_KeyboardEvent *event) {
     RimeContext context;
     RIME_STRUCT_INIT(RimeContext, context);
     rime_api->get_context(ime->session_id, &context);
-
-    // 打印调试信息
-    printf("[KEYUP DEBUG] Rime Context: composition.length=%d, preedit='%s', candidates=%d, preview='%s', highlighted=%d\n",
-           context.composition.length,
-           context.composition.preedit ? context.composition.preedit : "null",
-           context.menu.num_candidates,
-           context.commit_text_preview? context.commit_text_preview : "null",
-           context.menu.highlighted_candidate_index);
+    ime->candinates_shown = context.composition.length > 0 || context.composition.preedit;
 
     if (context.composition.length > 0) {
+        // 打印调试信息
+        printf("[KEYUP DEBUG] Rime Context: composition.length=%d, preedit='%s', candidates=%d, preview='%s', highlighted=%d\n",
+            context.composition.length,
+            context.composition.preedit ? context.composition.preedit : "null",
+            context.menu.num_candidates,
+            context.commit_text_preview? context.commit_text_preview : "null",
+            context.menu.highlighted_candidate_index);
         // 编辑模式，发送 Release 事件
         // 构建 Release 键序列
         char key_sequence[64];
         build_rime_key_sequence(0, 0, key_sequence, sizeof(key_sequence));  // Release 事件
         rime_api->simulate_key_sequence(ime->session_id, key_sequence);
     }
-
+    else{
+        printf("[INFO] No composition, nothing to release.\n");
+        return false; // 很大概率是其他组合按键
+    }
     rime_api->free_context(&context);
     return true; // key released
 }
@@ -679,11 +698,48 @@ static void simple_ime_render_status(SDL_Renderer *renderer, SimpleIME *ime) {
 }
 
 // 渲染候选词窗口
+// 渲染候选词窗口
 static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime) {
     if (!ime || !ime->is_active) return;
 
+    // 静态存储用于 fallback 候选词（当没有候选词时使用 preview 或 preedit）
+    static char fallback_candidate_text[256];
+
     ImeCandidateWindow window;
-    if (!simple_ime_get_candidate_window(ime, &window) || window.num_candidates == 0) {
+    if (!simple_ime_get_candidate_window(ime, &window)) {
+        return;
+    }
+    
+    // 如果没有候选词但有 preedit，把 preview 或 preedit 作为候选词
+    if (window.num_candidates == 0 && (window.preedit && strlen(window.preedit) > 0)) {
+        // 获取 Rime context 来获取 preview
+        RimeContext context;
+        RIME_STRUCT_INIT(RimeContext, context);
+        rime_api->get_context(ime->session_id, &context);
+        
+        if (context.commit_text_preview && strlen(context.commit_text_preview) > 0) {
+            // 使用 preview 作为唯一候选词
+            window.num_candidates = 1;
+            window.selected_index = 0;
+            strncpy(fallback_candidate_text, context.commit_text_preview, 255);
+            fallback_candidate_text[255] = '\0';
+            window.candidates[0].text = fallback_candidate_text;
+            window.candidates[0].index = 0;
+        } else if (window.preedit && strlen(window.preedit) > 0) {
+            // 使用 preedit 作为唯一候选词
+            window.num_candidates = 1;
+            window.selected_index = 0;
+            strncpy(fallback_candidate_text, window.preedit, 255);
+            fallback_candidate_text[255] = '\0';
+            window.candidates[0].text = fallback_candidate_text;
+            window.candidates[0].index = 0;
+        }
+        
+        rime_api->free_context(&context);
+    }
+    
+    // 如果还是没有候选词，不显示
+    if (window.num_candidates == 0) {
         return;
     }
 
@@ -704,26 +760,59 @@ static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime)
         required_height += 1 + 8;  // 分隔线(1px) + 间距
     }
     
-    // 候选词高度
-    char cand_text[1024] = {0};
-    int offset = 0;
-    int max_display = (window.num_candidates > 5) ? 5 : window.num_candidates;
-    
-    for (int i = 0; i < max_display; i++) {
-        char item[64];
-        snprintf(item, sizeof(item), "%d·%s ", i + 1, window.candidates[i].text);
-        if (offset + strlen(item) < sizeof(cand_text)) {
-            strcat(cand_text + offset, item);
-            offset += strlen(item);
-        }
+    // 候选词高度（只需要计算一个候选词的高度）
+    int max_display = (window.num_candidates > 8) ? 8 : window.num_candidates;
+    if (max_display > 0) {
+        int cand_h;
+        TTF_SizeUTF8(ime->font, "1·测试", NULL, &cand_h);
+        required_height += cand_h + 8;  // 候选词高度 + 下边距
     }
-    
-    int cand_text_w, cand_text_h;
-    TTF_SizeUTF8(ime->font, cand_text, &cand_text_w, &cand_text_h);
-    required_height += cand_text_h + 8;  // 候选词高度 + 下边距
     
     // 更新候选框高度（自适应）
     ime->candidate_rect.h = required_height;
+    
+    // 计算动态宽度
+    int required_width = 24;  // 左右边距（12px * 2）
+    
+    // Preedit 宽度
+    int preedit_width = 0;
+    if (window.preedit && strlen(window.preedit) > 0) {
+        int w, h;
+        TTF_SizeUTF8(ime->font, window.preedit, &w, &h);
+        preedit_width = w;
+    }
+    
+    // 候选词总宽度
+    int candidates_width = 0;
+    // printf("[DEBUG] 候选词宽度信息：\n");
+    for (int i = 0; i < max_display; i++) {
+        char item_text[64];
+        snprintf(item_text, sizeof(item_text), "%d·%s", i + 1, window.candidates[i].text);
+        
+        // 测量单个候选词的实际渲染宽度
+        SDL_Surface *test_surface = TTF_RenderUTF8_Blended(ime->font, item_text, (SDL_Color){0, 0, 0, 255});
+        if (test_surface) {
+            int item_w = test_surface->w;
+            candidates_width += item_w + 24; // 24px 为间距
+            // printf("  候选词[%d]: 完整文本='%s' -> 实际渲染宽度=%dpx\n", i, item_text, item_w);
+            SDL_FreeSurface(test_surface);
+        }
+    }
+    
+    // 取 preedit 和候选词的最大宽度
+    int max_content_width = (preedit_width > candidates_width) ? preedit_width : candidates_width;
+    required_width += max_content_width;
+    
+    // printf("[DEBUG] 宽度计算：preedit_width=%dpx, candidates_width=%dpx, max_content_width=%dpx, required_before_limit=%dpx\n", 
+    //        preedit_width, candidates_width, max_content_width, required_width);
+    
+    // 最小宽度限制（避免候选框太窄）
+    if (required_width < 320) {
+        required_width = 320;
+    }
+    
+    // 更新候选框宽度（自适应）
+    ime->candidate_rect.w = required_width;
     
     // 商业化配色方案（参考微软输入法）
     // 背景：白色，边框：浅灰色，高亮：浅蓝色
@@ -764,17 +853,56 @@ static void simple_ime_render_candidates(SDL_Renderer *renderer, SimpleIME *ime)
     }
 
     // 绘制候选词文字（深灰色，类似微软输入法）
-    SDL_Color cand_color = {51, 51, 51, 255};  // 深灰色
-    SDL_Surface *cand_surface = TTF_RenderUTF8_Blended(ime->font, cand_text, cand_color);
-    if (cand_surface) {
-        SDL_Texture *cand_texture = SDL_CreateTextureFromSurface(renderer, cand_surface);
-        if (cand_texture) {
-            int cand_y = (window.preedit && strlen(window.preedit) > 0) ? cand_rect.y + y_offset : cand_rect.y + 12;
-            SDL_Rect destRect = {cand_rect.x + 12, cand_y, cand_surface->w, cand_surface->h};
-            SDL_RenderCopy(renderer, cand_texture, NULL, &destRect);
-            SDL_DestroyTexture(cand_texture);
+    // 逐个渲染候选词，选中的候选词使用高亮样式
+    int cand_y = (window.preedit && strlen(window.preedit) > 0) ? cand_rect.y + y_offset : cand_rect.y + 12;
+    int x_offset = 12;  // 左边距
+    
+    for (int i = 0; i < max_display; i++) {
+        char item_text[64];
+        snprintf(item_text, sizeof(item_text), "%d·%s", i + 1, window.candidates[i].text);
+        
+        int item_w, item_h;
+        TTF_SizeUTF8(ime->font, item_text, &item_w, &item_h);
+        
+        // 检查是否是选中的候选词
+        if (i == window.selected_index) {
+            // 高亮样式：浅蓝色背景 + 蓝色文字
+            SDL_Color highlight_bg = {230, 240, 255, 255};  // 浅蓝色背景
+            SDL_Color highlight_fg = {0, 102, 204, 255};      // 蓝色文字
+            
+            // 绘制高亮背景（左右各留 4px padding）
+            SDL_Rect highlight_rect = {cand_rect.x + x_offset - 4, cand_y - 2, item_w + 8, item_h + 4};
+            SDL_SetRenderDrawColor(renderer, highlight_bg.r, highlight_bg.g, highlight_bg.b, highlight_bg.a);
+            SDL_RenderFillRect(renderer, &highlight_rect);
+            
+            // 绘制高亮文字
+            SDL_Color cand_color = highlight_fg;
+            SDL_Surface *cand_surface = TTF_RenderUTF8_Blended(ime->font, item_text, cand_color);
+            if (cand_surface) {
+                SDL_Texture *cand_texture = SDL_CreateTextureFromSurface(renderer, cand_surface);
+                if (cand_texture) {
+                    SDL_Rect destRect = {cand_rect.x + x_offset, cand_y, cand_surface->w, cand_surface->h};
+                    SDL_RenderCopy(renderer, cand_texture, NULL, &destRect);
+                    SDL_DestroyTexture(cand_texture);
+                }
+                SDL_FreeSurface(cand_surface);
+            }
+        } else {
+            // 普通样式：深灰色文字
+            SDL_Color cand_color = {51, 51, 51, 255};  // 深灰色
+            SDL_Surface *cand_surface = TTF_RenderUTF8_Blended(ime->font, item_text, cand_color);
+            if (cand_surface) {
+                SDL_Texture *cand_texture = SDL_CreateTextureFromSurface(renderer, cand_surface);
+                if (cand_texture) {
+                    SDL_Rect destRect = {cand_rect.x + x_offset, cand_y, cand_surface->w, cand_surface->h};
+                    SDL_RenderCopy(renderer, cand_texture, NULL, &destRect);
+                    SDL_DestroyTexture(cand_texture);
+                }
+                SDL_FreeSurface(cand_surface);
+            }
         }
-        SDL_FreeSurface(cand_surface);
+        
+        x_offset += item_w + 24;  // 移动到下一个候选词位置（间距 24px）
     }
 }
 

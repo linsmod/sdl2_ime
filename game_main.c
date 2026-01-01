@@ -200,10 +200,55 @@ void delete_last_utf8_char(char *str) {
     SDL_Rect input_rect = {100, 250, 500, 50};
     
     // 最大输入字符数（Unicode字符数）
-    #define MAX_INPUT_LEN 15
+    #define MAX_INPUT_LEN 100
     
     // 文本缓冲区（由应用程序管理）
     char *input_text = strdup("");
+    
+    // === 消息队列 ===
+    #define MAX_MESSAGES 5
+    #define MAX_MESSAGE_LEN 128
+    
+    // 消息队列结构
+    typedef struct {
+        char messages[MAX_MESSAGES][MAX_MESSAGE_LEN];
+        int count;
+        int start;  // 循环队列起始位置
+    } MessageQueue;
+    
+    MessageQueue msg_queue = {0};
+    
+    // 添加消息到队列
+    void add_message(MessageQueue *queue, const char *msg) {
+        if (!msg || !queue) return;
+        
+        // 将消息添加到队列末尾
+        int index = (queue->start + queue->count) % MAX_MESSAGES;
+        strncpy(queue->messages[index], msg, MAX_MESSAGE_LEN - 1);
+        queue->messages[index][MAX_MESSAGE_LEN - 1] = '\0';
+        
+        // 如果队列已满，移除最旧的消息
+        if (queue->count < MAX_MESSAGES) {
+            queue->count++;
+        } else {
+            queue->start = (queue->start + 1) % MAX_MESSAGES;
+        }
+    }
+    
+    // 渲染消息队列
+    void render_messages(SDL_Renderer *renderer, TTF_Font *font, MessageQueue *queue, int x, int y) {
+        if (!queue || queue->count == 0) return;
+        
+        SDL_Color msg_color = {200, 200, 200, 255};
+        int line_height = 24;
+        
+        // 从旧到新显示消息，最新的在最下面
+        for (int i = 0; i < queue->count; i++) {
+            int index = (queue->start + i) % MAX_MESSAGES;
+            int msg_y = y + i * line_height;
+            render_text(renderer, font, queue->messages[index], x, msg_y, msg_color);
+        }
+    }
     
     // 创建输入法（应用程序提供位置、字体、文本指针）
     // 状态指示器相对于输入框的偏移：右侧10像素，垂直对齐
@@ -211,32 +256,26 @@ void delete_last_utf8_char(char *str) {
             // 文本提交回调，将文本追加到输入缓冲区
             printf("[commit_callback] 提交文本: type='%s', text='%s'\n", type ? type : "NULL", text ? text : "NULL");
             if (text) {
-                // 先拼接文本
+                // 检查当前字符数
+                size_t current_char_count = utf8_strlen(input_text);
+                printf("[commit_callback] 当前字符数: %zu, 最大允许: %d\n", current_char_count, MAX_INPUT_LEN);
+                
+                // 计算要添加的文本的字符数
+                size_t added_char_count = utf8_strlen(text);
+                size_t new_char_count = current_char_count + added_char_count;
+                
+                // 限制输入长度
+                if (new_char_count > MAX_INPUT_LEN) {
+                    printf("[commit_callback] 输入超过最大长度限制，忽略\n");
+                    return;
+                }
+                
+                // 追加文本
                 size_t old_len = strlen(input_text);
                 size_t add_len = strlen(text);
                 input_text = (char*)realloc(input_text, old_len + add_len + 1);
                 strcpy(input_text + old_len, text);
-                
-                // 检查字符数，超长则截断
-                size_t char_count = utf8_strlen(input_text);
-                if (char_count > MAX_INPUT_LEN) {
-                    printf("[commit_callback] 输入超长(%zu字符)，截断到%d字符\n", char_count, MAX_INPUT_LEN);
-                    // 计算截断位置
-                    size_t pos = 0;
-                    size_t count = 0;
-                    const unsigned char *p = (const unsigned char *)input_text;
-                    while (*p && count < MAX_INPUT_LEN) {
-                        if (is_utf8_start(*p)) {
-                            count++;
-                        }
-                        p++;
-                        pos++;
-                    }
-                    // 截断
-                    input_text[pos] = '\0';
-                }
-                
-                printf("[commit_callback] 缓冲区长度: %zu, 字符数: %zu\n", 
+                printf("[commit_callback] 追加文本到缓冲区成功，新缓冲区长度: %zu, 字符数: %zu\n", 
                        strlen(input_text), utf8_strlen(input_text));
             }
         };
@@ -338,6 +377,14 @@ void delete_last_utf8_char(char *str) {
                     if (input_focused) {
                         // 输入框已激活，发送消息到控制台
                         printf("[游戏] 发送消息: '%s'\n", input_text);
+                        
+                        // 添加消息到队列
+                        if (strlen(input_text) > 0) {
+                            char msg_display[MAX_MESSAGE_LEN];
+                            snprintf(msg_display, sizeof(msg_display), "发送: %s", input_text);
+                            add_message(&msg_queue, msg_display);
+                        }
+                        
                         // 清空输入框
                         free(input_text);
                         input_text = strdup("");
@@ -396,6 +443,9 @@ void delete_last_utf8_char(char *str) {
             SDL_Color score_color = {255, 255, 255, 255};
             render_text(renderer, font, score_text, 10, 10, score_color);
         }
+        
+        // 渲染消息队列（在输入框下方）
+        render_messages(renderer, font, &msg_queue, 100, 310);
         
         // === 输入法渲染候选词和状态指示器 ===
         simple_ime_render(renderer, ime);
